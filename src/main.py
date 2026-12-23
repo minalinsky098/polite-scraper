@@ -44,8 +44,8 @@ def download(url):
                 headers={"User-Agent": USER_AGENT},
                 timeout=TIMEOUT_SECONDS,
             )
-        except requests.Timeout:
-            problem = "timeout"
+        except (requests.Timeout, requests.ConnectionError):
+            problem = "timeout or connection error"
         else:
             if response.status_code == 200:
                 response.encoding = "utf-8"
