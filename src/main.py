@@ -2,10 +2,12 @@ import json
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urljoin
 
 import requests
 from bs4 import BeautifulSoup
+from pydantic import BaseModel, Field, ValidationError
 
 START_URL = "https://books.toscrape.com/catalogue/page-1.html"
 USER_AGENT = "FlyRankInternship-A9/1.0 (+https://github.com/minalinsky098/polite-scraper)"
@@ -13,6 +15,19 @@ TIMEOUT_SECONDS = 10
 DELAY_SECONDS = 0.5
 MAX_PAGES = 3
 CACHE_DIR = Path("cache")
+OUTPUT_DIR = Path("output")
+
+
+class Book(BaseModel):
+    title: str = Field(min_length=1)
+    product_url: str = Field(pattern=r"^https://")
+    price_text: str
+    price_gbp: float = Field(gt=0)
+    availability_text: str
+    rating_text: Literal["One", "Two", "Three", "Four", "Five"]
+    description: str | None = None
+    source_page: str = Field(pattern=r"^https://")
+    fetched_at: datetime
 
 
 def fetch(url, cache_name):
@@ -88,6 +103,31 @@ def extract_book(book_url, source_page):
     }
 
 
+def normalize_book(raw):
+    return {**raw, "price_gbp": raw["price_text"].removeprefix("£")}
+
+
+def validate_books(raw_books):
+    books = {}
+    errors = []
+
+    for raw in raw_books:
+        try:
+            book = Book.model_validate(normalize_book(raw))
+        except ValidationError as error:
+            reasons = [f"{e['loc'][0]}: {e['msg']}" for e in error.errors()]
+            errors.append({"product_url": raw["product_url"], "reasons": reasons})
+            continue
+        books[book.product_url] = book.model_dump(mode="json")
+
+    return list(books.values()), errors
+
+
+def save_json(filename, data):
+    OUTPUT_DIR.mkdir(exist_ok=True)
+    text = json.dumps(data, indent=2, ensure_ascii=False)
+    (OUTPUT_DIR / filename).write_text(text, encoding="utf-8")
+
 def main():
     source_pages = discover_books()
 
@@ -95,8 +135,12 @@ def main():
     for book_url, source_page in source_pages.items():
         raw_books.append(extract_book(book_url, source_page))
 
-    print(json.dumps(raw_books[0], indent=2, ensure_ascii=False))
     print(f"detail_pages={len(raw_books)}")
+
+    books, errors = validate_books(raw_books)
+    save_json("books.json", books)
+    save_json("errors.json", errors)
+    print(f"valid_records={len(books)}, invalid_records={len(errors)}")
 
 
 if __name__ == "__main__":
