@@ -1,4 +1,5 @@
 import json
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,6 +17,10 @@ DELAY_SECONDS = 0.5
 MAX_PAGES = 3
 CACHE_DIR = Path("cache")
 OUTPUT_DIR = Path("output")
+MAX_ATTEMPTS = 2
+BROKEN_TEST_URL = "https://books.toscrape.com/catalogue/this-book-does-not-exist_0/index.html"
+
+stats = {"pages_fetched": 0, "cache_hits": 0}
 
 
 class Book(BaseModel):
@@ -30,38 +35,66 @@ class Book(BaseModel):
     fetched_at: datetime
 
 
+def download(url):
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        time.sleep(DELAY_SECONDS * attempt)
+        try:
+            response = requests.get(
+                url,
+                headers={"User-Agent": USER_AGENT},
+                timeout=TIMEOUT_SECONDS,
+            )
+        except requests.Timeout:
+            problem = "timeout"
+        else:
+            if response.status_code == 200:
+                response.encoding = "utf-8"
+                return response.text
+            problem = f"status {response.status_code}"
+            if response.status_code < 500:
+                break
+
+        if attempt < MAX_ATTEMPTS:
+            print(f"RETRY {url} ({problem})")
+
+    raise RuntimeError(problem)
+
+
 def fetch(url, cache_name):
     cache_file = CACHE_DIR / cache_name
 
     if cache_file.exists():
         html = cache_file.read_text(encoding="utf-8")
+        stats["cache_hits"] += 1
         print(f"CACHE HIT {url} ({len(html)} characters)")
         return html
 
-    time.sleep(DELAY_SECONDS)
-    response = requests.get(
-        url,
-        headers={"User-Agent": USER_AGENT},
-        timeout=TIMEOUT_SECONDS,
-    )
-    if response.status_code != 200:
-        raise RuntimeError(f"{url} returned status {response.status_code}")
-
-    response.encoding = "utf-8"
-    html = response.text
+    html = download(url)
     CACHE_DIR.mkdir(exist_ok=True)
     cache_file.write_text(html, encoding="utf-8")
+    stats["pages_fetched"] += 1
     print(f"FETCH {url} ({len(html)} characters)")
     return html
 
 
-def discover_books():
+def record_failure(failures, url, error):
+    print(f"FAILED {url}: {error}")
+    failures.append({"url": url, "reason": str(error)})
+
+
+def discover_books(failures):
     page_url = START_URL
+    catalogue_pages = 0
     discovered = 0
     source_pages = {}
 
     for page_number in range(1, MAX_PAGES + 1):
-        html = fetch(page_url, f"catalogue-page-{page_number}.html")
+        try:
+            html = fetch(page_url, f"catalogue-page-{page_number}.html")
+        except Exception as error:
+            record_failure(failures, page_url, error)
+            break
+        catalogue_pages += 1
         soup = BeautifulSoup(html, "html.parser")
 
         for link in soup.select("article.product_pod h3 a"):
@@ -75,7 +108,7 @@ def discover_books():
         page_url = urljoin(page_url, next_link["href"])
 
     print(
-        f"catalogue_pages={page_number}, discovered={discovered}, "
+        f"catalogue_pages={catalogue_pages}, discovered={discovered}, "
         f"unique_urls={len(source_pages)}"
     )
     return source_pages
@@ -129,11 +162,19 @@ def save_json(filename, data):
     (OUTPUT_DIR / filename).write_text(text, encoding="utf-8")
 
 def main():
-    source_pages = discover_books()
+    started_at = datetime.now(timezone.utc)
+    failures = []
+
+    source_pages = discover_books(failures)
+    if "--test-broken-page" in sys.argv:
+        source_pages[BROKEN_TEST_URL] = START_URL
 
     raw_books = []
     for book_url, source_page in source_pages.items():
-        raw_books.append(extract_book(book_url, source_page))
+        try:
+            raw_books.append(extract_book(book_url, source_page))
+        except Exception as error:
+            record_failure(failures, book_url, error)
 
     print(f"detail_pages={len(raw_books)}")
 
@@ -141,6 +182,20 @@ def main():
     save_json("books.json", books)
     save_json("errors.json", errors)
     print(f"valid_records={len(books)}, invalid_records={len(errors)}")
+
+    duration = datetime.now(timezone.utc) - started_at
+    report = {
+        "started_at": started_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "duration_seconds": round(duration.total_seconds(), 1),
+        "pages_fetched": stats["pages_fetched"],
+        "cache_hits": stats["cache_hits"],
+        "valid_records": len(books),
+        "invalid_records": len(errors),
+        "failed_pages": len(failures),
+        "failures": failures,
+    }
+    save_json("run-report.json", report)
+    print(json.dumps(report, indent=2))
 
 
 if __name__ == "__main__":
